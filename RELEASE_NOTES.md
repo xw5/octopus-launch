@@ -1,5 +1,71 @@
 # Release Notes / 发布说明
 
+## v1.2.0 — 2026-12-25
+
+<a id="中文"></a>
+
+### 中文
+
+**新功能**
+
+- **网址站点图标（Favicon）**：网址菜单项自动在后台抓取站点图标并缓存到 `%APPDATA%\octopus-launch\favicons`；首次命中前显示内置地球图标，抓取完成后菜单自动刷新
+- **网址项右键菜单**：右键点击网址项可"复制网址"，或"用指定浏览器打开"（二级菜单列出已配置浏览器）
+- **浏览器自动探测与管理**：首次运行自动探测本机已安装的浏览器（Edge / Chrome / Firefox / Brave / Opera / Vivaldi / 360 / QQ / 搜狗 / UC / 2345 / IE 等）；设置窗口新增"浏览器"分组，可添加、删除自定义浏览器，配置新增 `browsers` 字段
+- **菜单树拖拽排序**：设置窗口支持拖拽菜单项调整同级顺序与父子归属，并显示放置位置指示
+
+**改进与修复**
+
+- **修复中文 / 非 ASCII 路径图标显示错误**：`SHGetFileInfoW` 调用前未将 UTF-8 字符串转为 UTF-16，导致程序图标取不到而显示白页；不存在路径的兜底图标一并修复
+- **内置图标重绘**：文件夹图标改为一体化轮廓，新增程序兜底图标
+- **菜单视觉细节**：新增边框、箭头与禁用态配色，统一右键菜单风格
+
+**安装与使用**
+
+- 下载 `octopus_launch.exe`（x64，绿色单文件，无需安装），放到任意目录直接运行
+- 若已安装旧版本，直接覆盖运行即可（配置位置不变，旧配置会自动探测并填充浏览器列表）
+
+**环境要求**
+
+- Windows 10 / 11（x64）
+
+**反馈**
+
+- 问题反馈：https://github.com/xw5/octopus-launch/issues
+
+---
+
+<a id="english"></a>
+
+### English
+
+**New features**
+
+- **Site favicons for URL items**: URL menu entries now fetch the site's favicon in the background and cache it under `%APPDATA%\octopus-launch\favicons`; the built-in globe icon is shown until the icon is ready, then the menu refreshes automatically
+- **Context menu for URL items**: right-click a URL entry to "Copy URL" or "Open with browser" (a submenu listing configured browsers)
+- **Browser auto-detection & management**: installed browsers (Edge / Chrome / Firefox / Brave / Opera / Vivaldi / 360 / QQ / Sogou / UC / 2345 / IE, etc.) are detected on first run; a new "Browsers" section in settings lets you add or remove custom browsers, saved in the new `browsers` config field
+- **Drag-and-drop menu tree**: reorder siblings or change parent items directly in the settings window, with drop-position indicators
+
+**Improvements & fixes**
+
+- **Fixed icons for non-ASCII paths**: `SHGetFileInfoW` previously received UTF-8 bytes cast to UTF-16, causing program icons to fall back to a blank page; the fallback icon for missing paths is fixed as well
+- **Built-in icons redrawn**: unified folder outline plus a new fallback application icon
+- **Menu visuals**: added border, arrow, and disabled-state colors, with a matching context-menu style
+
+**Install & Usage**
+
+- Download `octopus_launch.exe` (x64, portable single file, no installation required), put it anywhere and run it
+- If upgrading from an older version, just replace the executable (config location unchanged; existing configs are automatically populated with detected browsers)
+
+**Requirements**
+
+- Windows 10 / 11 (x64)
+
+**Feedback**
+
+- Issues: https://github.com/xw5/octopus-launch/issues
+
+---
+
 ## v1.1.0 — 2026-11-26
 
 <a id="中文"></a>

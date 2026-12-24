@@ -17,7 +17,10 @@ type
     lkTypeDir, lkTypeSep, lkNewItem, lkNewChild, lkUntitled, lkEmptyMenu,
     lkTraySettings, lkTrayExit, lkLanguage, lkProgFilter, lkDirNotExist,
     lkAppNotExist, lkLangSystem, lkImport, lkExport, lkMenuFilter,
-    lkImportFailed
+    lkImportFailed,
+    lkCtxCopyUrl, lkCtxOpenWith, lkCtxNoBrowser,
+    lkBrowserGroup, lkBrowserName, lkBrowserPath, lkBrowserAdd,
+    lkBrowserNotExist
   );
 
   TLangNotify = procedure of object;
@@ -80,7 +83,15 @@ const
     '导入',                               // lkImport
     '导出',                               // lkExport
     '菜单 JSON|*.json|所有文件|*.*',      // lkMenuFilter
-    '导入失败'                            // lkImportFailed
+    '导入失败',                           // lkImportFailed
+    '复制网址',                           // lkCtxCopyUrl
+    '用指定浏览器打开',                   // lkCtxOpenWith
+    '未配置浏览器',                       // lkCtxNoBrowser
+    '浏览器',                             // lkBrowserGroup
+    '名称:',                              // lkBrowserName
+    '程序:',                              // lkBrowserPath
+    '添加',                               // lkBrowserAdd
+    '浏览器程序不存在: '                  // lkBrowserNotExist
   );
 
   EN_TEXT: array[TLangKey] of string = (
@@ -127,7 +138,15 @@ const
     'Import',                             // lkImport
     'Export',                             // lkExport
     'Menu JSON|*.json|All files|*.*',     // lkMenuFilter
-    'Import failed'                       // lkImportFailed
+    'Import failed',                      // lkImportFailed
+    'Copy URL',                           // lkCtxCopyUrl
+    'Open with browser',                  // lkCtxOpenWith
+    'No browser configured',              // lkCtxNoBrowser
+    'Browsers',                           // lkBrowserGroup
+    'Name:',                              // lkBrowserName
+    'Program:',                           // lkBrowserPath
+    'Add',                                // lkBrowserAdd
+    'Browser not found: '                 // lkBrowserNotExist
   );
 
 var

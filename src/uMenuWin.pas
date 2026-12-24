@@ -6,7 +6,8 @@ interface
 
 uses
   Windows, Messages, SysUtils, Classes, Graphics, Forms, Controls, ExtCtrls,
-  LMessages, LCLType, Math, uConfig, uIcons, uLauncher, uHooks, uWinEx, uLang;
+  LMessages, LCLType, Math, uConfig, uIcons, uFavicons, uLauncher, uHooks,
+  uWinEx, uLang;
 
 type
   { TMenuForm - 自绘暗色菜单窗口，支持递归子菜单 }
@@ -24,10 +25,13 @@ type
     FSubTimer: TTimer;
     FSubCloseTimer: TTimer;  // 悬停移开后延时关子菜单（立即关会挡住斜穿移向子菜单的路径）
     FCloseTimer: TTimer;     // 鼠标移出后延时关闭检查
+    FIconTimer: TTimer;      // 监听站点图标后台下载完成并刷新
+    FSeenIconVersion: Integer;
     FMonitor: TRect;
     procedure OnSubTimer(Sender: TObject);
     procedure OnSubCloseCheck(Sender: TObject);
     procedure OnCloseCheck(Sender: TObject);
+    procedure OnIconTimer(Sender: TObject);
     procedure HandlePaint(Sender: TObject);
     procedure HandleMouseMove(Sender: TObject; Shift: TShiftState; X, Y: Integer);
     procedure HandleMouseUp(Sender: TObject; Button: TMouseButton;
@@ -42,6 +46,7 @@ type
     procedure OpenSubmenu(AIdx: Integer = -1);
     procedure CloseSubmenu;
     function CursorInItemRow(AIdx: Integer): Boolean;
+    procedure ShowUrlContextMenu(const AURL: string);
   protected
     procedure CreateParams(var Params: TCreateParams); override;
   public
@@ -61,6 +66,47 @@ type
     property Items: TMenuItemList read FItems write FItems;
     property HoverIndex: Integer read FHover write FHover;
     property ParentMenu: TMenuForm read FParentMenu write FParentMenu;
+  end;
+
+  { TContextMenuForm - 网址项右键菜单（复制网址 / 用指定浏览器打开） }
+  TContextMenuForm = class(TForm)
+  private
+    FMode: (cmmRoot, cmmBrowsers);
+    FURL: string;
+    FBrowsers: TBrowserList;
+    FSub: TContextMenuForm;
+    FSubTimer: TTimer;
+    FHover: Integer;
+    FItemRects: array of TRect;
+    FContentHeight: Integer;
+    FWork: TRect;
+    procedure HandlePaintCtx(Sender: TObject);
+    procedure HandleMouseMoveCtx(Sender: TObject; Shift: TShiftState; X, Y: Integer);
+    procedure HandleMouseUpCtx(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Integer);
+    procedure HandleKeyDownCtx(Sender: TObject; var Key: Word; Shift: TShiftState);
+    procedure HandleWMActivateCtx(var Msg: TLMActivate); message WM_ACTIVATE;
+    procedure HandleCMMouseLeaveCtx(var Msg: TLMessage); message CM_MOUSELEAVE;
+    procedure OnSubTimerCtx(Sender: TObject);
+    function ItemCount: Integer;
+    function ItemCaption(AIdx: Integer): string;
+    function IsSepCtx(AIdx: Integer): Boolean;
+    function IsEnabledCtx(AIdx: Integer): Boolean;
+    function HasSubCtx(AIdx: Integer): Boolean;
+    function ItemIconCtx(AIdx: Integer): string;
+    function HitTestCtx(X, Y: Integer): Integer;
+    procedure OpenBrowserSubmenu;
+    procedure CloseBrowserSubmenu;
+    procedure ChooseCtx(AIdx: Integer);
+  protected
+    procedure CreateParams(var Params: TCreateParams); override;
+  public
+    constructor CreateNew(AOwner: TComponent; Num: Integer = 0); override;
+    destructor Destroy; override;
+    procedure InitRoot(const AURL: string; ABrowsers: TBrowserList);
+    procedure InitBrowsers(const AURL: string; ABrowsers: TBrowserList);
+    procedure LayoutCtx;
+    procedure PopupAt(const APoint: TPoint; const AWork: TRect);
   end;
 
 var
@@ -83,8 +129,17 @@ const
   COLOR_BG      = $26201C; // RGB(28,28,38)
   COLOR_HOVER   = $4A3634; // RGB(52,54,74)
   COLOR_TEXT    = $F0E4E4; // RGB(228,228,240)
-  COLOR_SEP     = $5C4846; // RGB(70,72,92)
+  COLOR_SEP     = $6A524E; // RGB(78,82,106)
   COLOR_ACCENT  = $C8DC40; // RGB(64,220,200)
+  COLOR_ARROW   = $CDB0A8; // RGB(168,176,205)
+  COLOR_BORDER  = $4C3834; // RGB(52,56,76)
+  COLOR_DISABLED = $887470; // RGB(112,116,136)
+  CTX_ITEM_H = 32;
+  CTX_SEP_H = 9;
+  CTX_PAD = 5;
+  CTX_MIN_W = 180;
+  CTX_CORNER = 8;
+  CTX_ICON = 18;
 
 procedure RegisterMenu(F: TMenuForm);
 begin
@@ -104,6 +159,81 @@ begin
       SetLength(OpenMenus, Length(OpenMenus) - 1);
       Exit;
     end;
+end;
+
+var
+  OpenContexts: array of TContextMenuForm;
+
+procedure RegisterContext(F: TContextMenuForm);
+begin
+  SetLength(OpenContexts, Length(OpenContexts) + 1);
+  OpenContexts[Length(OpenContexts) - 1] := F;
+end;
+
+procedure UnregisterContext(F: TContextMenuForm);
+var
+  I, J: Integer;
+begin
+  for I := 0 to Length(OpenContexts) - 1 do
+    if OpenContexts[I] = F then
+    begin
+      for J := I to Length(OpenContexts) - 2 do
+        OpenContexts[J] := OpenContexts[J + 1];
+      SetLength(OpenContexts, Length(OpenContexts) - 1);
+      Exit;
+    end;
+end;
+
+procedure CloseAllContexts;
+var
+  Saved: array of TContextMenuForm;
+  I: Integer;
+begin
+  if Length(OpenContexts) = 0 then Exit;
+  Saved := Copy(OpenContexts, 0, Length(OpenContexts));
+  SetLength(OpenContexts, 0);
+  for I := Length(Saved) - 1 downto 0 do
+  begin
+    Saved[I].Visible := False;
+    Saved[I].Release;
+  end;
+end;
+
+function CursorInAnyOpenWindow(const P: TPoint): Boolean;
+var
+  I: Integer;
+  R: TRect;
+begin
+  Result := False;
+  for I := 0 to Length(OpenMenus) - 1 do
+    if OpenMenus[I].HandleAllocated and
+       GetWindowRect(OpenMenus[I].Handle, R) then
+    begin
+      R := Rect(R.Left - CLOSE_SLOP, R.Top - CLOSE_SLOP,
+        R.Right + CLOSE_SLOP, R.Bottom + CLOSE_SLOP);
+      if PtInRect(R, P) then Exit(True);
+    end;
+  for I := 0 to Length(OpenContexts) - 1 do
+    if OpenContexts[I].HandleAllocated and
+       GetWindowRect(OpenContexts[I].Handle, R) then
+    begin
+      R := Rect(R.Left - CLOSE_SLOP, R.Top - CLOSE_SLOP,
+        R.Right + CLOSE_SLOP, R.Bottom + CLOSE_SLOP);
+      if PtInRect(R, P) then Exit(True);
+    end;
+end;
+
+function ActiveWindowIsOpenPopup(AHandle: HWND): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 0 to Length(OpenMenus) - 1 do
+    if OpenMenus[I].HandleAllocated and (OpenMenus[I].Handle = AHandle) then
+      Exit(True);
+  for I := 0 to Length(OpenContexts) - 1 do
+    if OpenContexts[I].HandleAllocated and (OpenContexts[I].Handle = AHandle) then
+      Exit(True);
 end;
 
 { TMenuForm }
@@ -143,6 +273,12 @@ begin
   FCloseTimer.Interval := 350;
   FCloseTimer.Enabled := False;
   FCloseTimer.OnTimer := @OnCloseCheck;
+
+  FSeenIconVersion := FaviconCacheVersion;
+  FIconTimer := TTimer.Create(Self);
+  FIconTimer.Interval := 120;
+  FIconTimer.OnTimer := @OnIconTimer;
+  FIconTimer.Enabled := True;
 end;
 
 destructor TMenuForm.Destroy;
@@ -182,30 +318,33 @@ begin
   end;
 end;
 
+procedure TMenuForm.OnIconTimer(Sender: TObject);
+var
+  V: Integer;
+begin
+  V := FaviconCacheVersion;
+  if V <> FSeenIconVersion then
+  begin
+    FSeenIconVersion := V;
+    Invalidate;
+  end;
+end;
+
 procedure TMenuForm.OnCloseCheck(Sender: TObject);
 var
-  I: Integer;
   P: TPoint;
-  R: TRect;
 begin
-  if Length(OpenMenus) = 0 then
+  if (Length(OpenMenus) = 0) and (Length(OpenContexts) = 0) then
   begin
     FCloseTimer.Enabled := False;
     Exit;
   end;
   GetCursorPos(P);
-  for I := 0 to Length(OpenMenus) - 1 do
-    if OpenMenus[I].HandleAllocated and
-       GetWindowRect(OpenMenus[I].Handle, R) then
-    begin
-      // 外扩 CLOSE_SLOP 后再判定：贴边空隙/菜单间隙/圆角不算移出
-      R := Rect(R.Left - CLOSE_SLOP, R.Top - CLOSE_SLOP,
-        R.Right + CLOSE_SLOP, R.Bottom + CLOSE_SLOP);
-      if PtInRect(R, P) then
-        Exit; // 光标仍在菜单附近：保持定时器继续轮询，等真正移出再关。
-              // 不能一次性退出——否则之后光标移远时定时器已被消费、
-              // 又没有新的 CM_MOUSELEAVE 再武装，菜单会永远滞留
-    end;
+  // 外扩 CLOSE_SLOP 后再判定：贴边空隙/菜单间隙/圆角不算移出
+  if CursorInAnyOpenWindow(P) then
+    Exit; // 光标仍在菜单附近：保持定时器继续轮询，等真正移出再关。
+          // 不能一次性退出——否则之后光标移远时定时器已被消费、
+          // 又没有新的 CM_MOUSELEAVE 再武装，菜单会永远滞留
   DebugLog(Format('CloseCheck: cursor=(%d,%d) menus=%d -> close all', [P.X, P.Y, Length(OpenMenus)]));
   FCloseTimer.Enabled := False;
   CloseAllMenus;
@@ -216,15 +355,14 @@ end;
 // 占着 hsMenuOpen 状态导致后续触发永远无响应
 procedure TMenuForm.HandleWMActivate(var Msg: TLMActivate);
 var
-  I: Integer;
   Related: HWND;
 begin
   inherited;
-  if (Msg.Active <> WA_INACTIVE) or (Length(OpenMenus) = 0) then Exit;
+  if (Msg.Active <> WA_INACTIVE) or
+     ((Length(OpenMenus) = 0) and (Length(OpenContexts) = 0)) then Exit;
   Related := Msg.ActiveWindow;
-  for I := 0 to Length(OpenMenus) - 1 do
-    if OpenMenus[I].HandleAllocated and (OpenMenus[I].Handle = Related) then
-      Exit; // 激活转移到了菜单链内的窗口（如子菜单），不关闭
+  if ActiveWindowIsOpenPopup(Related) then
+    Exit; // 激活转移到了菜单链内的窗口（如子菜单/右键菜单），不关闭
   DebugLog(Format('Deactivate: related=%x -> close all', [PtrUInt(Related)]));
   CloseAllMenus;
 end;
@@ -300,6 +438,45 @@ begin
       Exit(I);
 end;
 
+procedure DrawRightArrow(ACanvas: TCanvas; AX, AY, ASize: Integer;
+  AColor: TColor);
+var
+  Pts: array[0..2] of TPoint;
+begin
+  ACanvas.Pen.Style := psSolid;
+  ACanvas.Pen.Width := 2;
+  ACanvas.Pen.Color := AColor;
+  Pts[0] := Point(AX, AY - ASize);
+  Pts[1] := Point(AX + ASize, AY);
+  Pts[2] := Point(AX, AY + ASize);
+  ACanvas.Polyline(Pts);
+  ACanvas.Pen.Width := 1;
+end;
+
+procedure DrawScrollArrow(ACanvas: TCanvas; AX, AY, ASize: Integer;
+  AColor: TColor; AUp: Boolean);
+var
+  Pts: array[0..2] of TPoint;
+begin
+  ACanvas.Pen.Style := psSolid;
+  ACanvas.Pen.Width := 2;
+  ACanvas.Pen.Color := AColor;
+  if AUp then
+  begin
+    Pts[0] := Point(AX - ASize, AY + ASize div 2);
+    Pts[1] := Point(AX, AY - ASize div 2);
+    Pts[2] := Point(AX + ASize, AY + ASize div 2);
+  end
+  else
+  begin
+    Pts[0] := Point(AX - ASize, AY - ASize div 2);
+    Pts[1] := Point(AX, AY + ASize div 2);
+    Pts[2] := Point(AX + ASize, AY - ASize div 2);
+  end;
+  ACanvas.Polyline(Pts);
+  ACanvas.Pen.Width := 1;
+end;
+
 procedure TMenuForm.DrawItems(ACanvas: TCanvas);
 var
   I: Integer;
@@ -339,20 +516,37 @@ begin
 
     ACanvas.Font.Color := COLOR_TEXT;
 
-    // 图标
+    // 图标：网址始终用地球；目录用文件夹；纯软件分类用程序窗口图标；
+    // 可执行程序优先用真实 exe 图标，取不到时用内置窗口占位，避免留白
     IR := Rect(R.Left + 8, R.Top + (ITEM_H - ICON_SIZE) div 2,
       R.Left + 8 + ICON_SIZE, R.Top + (ITEM_H + ICON_SIZE) div 2);
-    case Item.Typ of
-      itApp:
-        begin
-          IconH := GetAppIcon(Item.Target);
-          if IconH <> 0 then
-            DrawIconEx(ACanvas.Handle, IR.Left, IR.Top, IconH,
-              ICON_SIZE, ICON_SIZE, 0, HBRUSH(0), DI_NORMAL);
-        end;
-      itUrl: DrawBuiltInIcon(ACanvas.Handle, bkUrl, IR);
-      itDir: DrawBuiltInIcon(ACanvas.Handle, bkDir, IR);
-    end;
+    if (Item.Typ = itApp) and (Item.Children.Count > 0) and
+       (Trim(Item.Target) = '') then
+      DrawBuiltInIcon(ACanvas.Handle, bkApp, IR)
+    else
+      case Item.Typ of
+        itApp:
+          begin
+            IconH := GetAppIcon(Item.Target);
+            if IconH <> 0 then
+              DrawIconEx(ACanvas.Handle, IR.Left, IR.Top, IconH,
+                ICON_SIZE, ICON_SIZE, 0, HBRUSH(0), DI_NORMAL)
+            else
+              DrawBuiltInIcon(ACanvas.Handle, bkApp, IR);
+          end;
+        itUrl:
+          begin
+            IconH := 0;
+            if Trim(Item.Target) <> '' then
+              IconH := GetUrlIcon(Item.Target);
+            if IconH <> 0 then
+              DrawIconEx(ACanvas.Handle, IR.Left, IR.Top, IconH,
+                ICON_SIZE, ICON_SIZE, 0, HBRUSH(0), DI_NORMAL)
+            else
+              DrawBuiltInIcon(ACanvas.Handle, bkUrl, IR);
+          end;
+        itDir: DrawBuiltInIcon(ACanvas.Handle, bkDir, IR);
+      end;
 
     // 图标绘制/字体切换会污染 DC（背景模式变 OPAQUE、残留外部画刷），
     // 且 LCL 对相同 Style 不重设 DC——必须强制切换样式逼 LCL 重新同步
@@ -363,15 +557,32 @@ begin
     ACanvas.TextOut(R.Left + 14 + ICON_SIZE, R.Top + (ITEM_H - ACanvas.TextHeight('Hg')) div 2,
       Item.Caption);
 
-    // 子菜单箭头
+    // 子菜单箭头（矢量绘制，避免字体字符粗细不匀；悬停/展开时用强调色）
     if Item.Children.Count > 0 then
     begin
-      ACanvas.Font.Size := Font.Size + 3;
-      ACanvas.Brush.Style := bsSolid;
-      ACanvas.Brush.Style := bsClear;
-      ACanvas.TextOut(R.Right - 18, R.Top + (ITEM_H - ACanvas.TextHeight('>')) div 2, '›');
-      ACanvas.Font.Size := Font.Size;
+      if (I = FHover) or (I = FSubIndex) then
+        DrawRightArrow(ACanvas, R.Right - 13, R.Top + ITEM_H div 2, 4,
+          COLOR_ACCENT)
+      else
+        DrawRightArrow(ACanvas, R.Right - 13, R.Top + ITEM_H div 2, 4,
+          COLOR_ARROW);
     end;
+  end;
+
+  // 1px 内描边，深色背景上轮廓更清楚
+  ACanvas.Pen.Style := psSolid;
+  ACanvas.Pen.Width := 1;
+  ACanvas.Pen.Color := COLOR_BORDER;
+  ACanvas.Brush.Style := bsClear;
+  ACanvas.RoundRect(1, 1, Width - 1, Height - 1, CORNER, CORNER);
+
+  // 内容超出可视高度时，上下显示滚动提示（滚动逻辑保持不变）
+  if FContentHeight > Height then
+  begin
+    if FScrollTop > 0 then
+      DrawScrollArrow(ACanvas, Width div 2, 4, 4, COLOR_ARROW, True);
+    if FScrollTop + Height < FContentHeight then
+      DrawScrollArrow(ACanvas, Width div 2, Height - 4, 4, COLOR_ARROW, False);
   end;
 end;
 
@@ -496,6 +707,17 @@ var
   Idx: Integer;
   Item: TMenuItem;
 begin
+  if Button = mbRight then
+  begin
+    Idx := HitTest(X, Y);
+    if (Idx >= 0) and (Idx < FItems.Count) then
+    begin
+      Item := FItems[Idx];
+      if (Item.Typ = itUrl) and (Trim(Item.Target) <> '') then
+        ShowUrlContextMenu(Trim(Item.Target));
+    end;
+    Exit;
+  end;
   if Button <> mbLeft then Exit;
   Idx := HitTest(X, Y);
   if Idx < 0 then Exit;
@@ -580,10 +802,11 @@ begin
   SR.Left := SR.Left + Self.Left;
   SR.Right := SR.Right + Self.Left;
 
-  Sub.Left := SR.Right + 2;
+  // 相对父窗口外缘定位，保持固定 2px 间隙（原先按条目右缘定位会压住父菜单 4px）
+  Sub.Left := Self.Left + Self.Width + 2;
   Sub.Top := SR.Top;
   if Sub.Left + Sub.Width > Work.Right then
-    Sub.Left := SR.Left - Sub.Width - 2;
+    Sub.Left := Self.Left - Sub.Width - 2;
   Sub.Left := Max(Work.Left, Min(Sub.Left, Work.Right - Sub.Width));
   Sub.Top := Max(Work.Top, Min(Sub.Top, Work.Bottom - Sub.Height));
   Sub.Show;
@@ -598,24 +821,466 @@ end;
 
 class procedure TMenuForm.CloseIfClickOutside;
 var
+  P: TPoint;
+begin
+  if (Length(OpenMenus) = 0) and (Length(OpenContexts) = 0) then Exit;
+  GetCursorPos(P);
+  // 与关闭判定同样的容差：贴边空隙/菜单间隙/圆角不算菜单外
+  if CursorInAnyOpenWindow(P) then
+    Exit; // 菜单内的点击交给正常 MouseUp 处理
+  DebugLog('Outside mousedown -> close all');
+  CloseAllMenus;
+end;
+
+procedure TMenuForm.ShowUrlContextMenu(const AURL: string);
+var
+  Ctx: TContextMenuForm;
+  P: TPoint;
+  Work: TRect;
+begin
+  if Trim(AURL) = '' then Exit;
+  CloseAllContexts;
+  GetCursorPos(P);
+  Work := MonitorWork;
+  Ctx := TContextMenuForm.CreateNew(nil);
+  Ctx.InitRoot(AURL, Config.Browsers);
+  Ctx.PopupAt(P, Work);
+end;
+
+{ TContextMenuForm }
+
+constructor TContextMenuForm.CreateNew(AOwner: TComponent; Num: Integer);
+begin
+  inherited CreateNew(AOwner, Num);
+  FHover := -1;
+  FMode := cmmRoot;
+  BorderStyle := bsNone;
+  FormStyle := fsStayOnTop;
+  Position := poDesigned;
+  Color := COLOR_BG;
+  DoubleBuffered := True;
+  Font.Name := 'Segoe UI';
+  Font.Size := 10;
+  OnPaint := @HandlePaintCtx;
+  OnMouseMove := @HandleMouseMoveCtx;
+  OnMouseUp := @HandleMouseUpCtx;
+  OnKeyDown := @HandleKeyDownCtx;
+  KeyPreview := True;
+
+  FSubTimer := TTimer.Create(Self);
+  FSubTimer.Interval := 160;
+  FSubTimer.Enabled := False;
+  FSubTimer.OnTimer := @OnSubTimerCtx;
+end;
+
+destructor TContextMenuForm.Destroy;
+begin
+  UnregisterContext(Self);
+  FSub := nil;
+  inherited Destroy;
+end;
+
+procedure TContextMenuForm.CreateParams(var Params: TCreateParams);
+begin
+  inherited CreateParams(Params);
+  Params.Style := Params.Style and not (WS_CAPTION or WS_SIZEBOX);
+  Params.ExStyle := Params.ExStyle or WS_EX_TOOLWINDOW or WS_EX_TOPMOST;
+  Params.WindowClass.Style := Params.WindowClass.Style or CS_DROPSHADOW;
+end;
+
+procedure TContextMenuForm.InitRoot(const AURL: string;
+  ABrowsers: TBrowserList);
+begin
+  FMode := cmmRoot;
+  FURL := Trim(AURL);
+  FBrowsers := ABrowsers;
+end;
+
+procedure TContextMenuForm.InitBrowsers(const AURL: string;
+  ABrowsers: TBrowserList);
+begin
+  FMode := cmmBrowsers;
+  FURL := Trim(AURL);
+  FBrowsers := ABrowsers;
+end;
+
+function TContextMenuForm.ItemCount: Integer;
+begin
+  if FMode = cmmRoot then
+    Result := 3
+  else if FBrowsers <> nil then
+    Result := FBrowsers.Count
+  else
+    Result := 0;
+end;
+
+function TContextMenuForm.ItemCaption(AIdx: Integer): string;
+begin
+  Result := '';
+  if FMode = cmmRoot then
+  begin
+    case AIdx of
+      0: Result := L(lkCtxCopyUrl);
+      2:
+        if (FBrowsers = nil) or (FBrowsers.Count = 0) then
+          Result := L(lkCtxNoBrowser)
+        else
+          Result := L(lkCtxOpenWith);
+    end;
+  end
+  else if (FBrowsers <> nil) and (AIdx >= 0) and (AIdx < FBrowsers.Count) then
+  begin
+    Result := Trim(FBrowsers[AIdx].Name);
+    if Result = '' then
+      Result := ExtractFileName(FBrowsers[AIdx].Path);
+  end;
+end;
+
+function TContextMenuForm.IsSepCtx(AIdx: Integer): Boolean;
+begin
+  Result := (FMode = cmmRoot) and (AIdx = 1);
+end;
+
+function TContextMenuForm.IsEnabledCtx(AIdx: Integer): Boolean;
+begin
+  if IsSepCtx(AIdx) then
+    Result := False
+  else if (FMode = cmmRoot) and (AIdx = 2) then
+    Result := (FBrowsers <> nil) and (FBrowsers.Count > 0)
+  else
+    Result := True;
+end;
+
+function TContextMenuForm.HasSubCtx(AIdx: Integer): Boolean;
+begin
+  Result := (FMode = cmmRoot) and (AIdx = 2) and
+    (FBrowsers <> nil) and (FBrowsers.Count > 0);
+end;
+
+function TContextMenuForm.ItemIconCtx(AIdx: Integer): string;
+begin
+  if (FMode = cmmBrowsers) and (FBrowsers <> nil) and
+     (AIdx >= 0) and (AIdx < FBrowsers.Count) then
+    Result := FBrowsers[AIdx].Path
+  else
+    Result := '';
+end;
+
+function TContextMenuForm.HitTestCtx(X, Y: Integer): Integer;
+var
   I: Integer;
+begin
+  Result := -1;
+  for I := 0 to ItemCount - 1 do
+    if (X >= 0) and (X < Width) and
+       (Y >= FItemRects[I].Top) and (Y < FItemRects[I].Bottom) then
+      Exit(I);
+end;
+
+procedure TContextMenuForm.LayoutCtx;
+var
+  I, W, H, TW, MaxW, Y: Integer;
+begin
+  MaxW := CTX_MIN_W;
+  Canvas.Font := Font;
+  for I := 0 to ItemCount - 1 do
+    if not IsSepCtx(I) then
+    begin
+      TW := Canvas.TextWidth(ItemCaption(I));
+      W := TW + 26;
+      if FMode = cmmBrowsers then
+        Inc(W, CTX_ICON + 8);
+      if HasSubCtx(I) then
+        Inc(W, 18);
+      if W > MaxW then MaxW := W;
+    end;
+  Width := MaxW;
+
+  SetLength(FItemRects, ItemCount);
+  Y := CTX_PAD;
+  for I := 0 to ItemCount - 1 do
+  begin
+    if IsSepCtx(I) then
+      H := CTX_SEP_H
+    else
+      H := CTX_ITEM_H;
+    FItemRects[I] := Rect(CTX_PAD, Y, Width - CTX_PAD, Y + H);
+    Inc(Y, H);
+  end;
+  FContentHeight := Y + CTX_PAD;
+  Height := FContentHeight;
+  if (FWork.Bottom > FWork.Top) and
+     (Height > FWork.Bottom - FWork.Top - 16) then
+    Height := FWork.Bottom - FWork.Top - 16;
+
+  SetWindowRgn(Handle,
+    CreateRoundRectRgn(0, 0, Width + 1, Height + 1, CTX_CORNER, CTX_CORNER), True);
+end;
+
+procedure TContextMenuForm.PopupAt(const APoint: TPoint; const AWork: TRect);
+begin
+  FWork := AWork;
+  LayoutCtx;
+  Left := APoint.X + 2;
+  Top := APoint.Y + 2;
+  if Left + Width > FWork.Right then
+    Left := APoint.X - Width - 2;
+  if Top + Height > FWork.Bottom then
+    Top := APoint.Y - Height - 2;
+  if Left < FWork.Left then Left := FWork.Left;
+  if Top < FWork.Top then Top := FWork.Top;
+  if Left + Width > FWork.Right then
+    Left := Max(FWork.Left, FWork.Right - Width);
+  if Top + Height > FWork.Bottom then
+    Top := Max(FWork.Top, FWork.Bottom - Height);
+
+  RegisterContext(Self);
+  Show;
+  SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+    SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+  Invalidate;
+  SetFocus;
+end;
+
+procedure TContextMenuForm.HandlePaintCtx(Sender: TObject);
+var
+  Bmp: TBitmap;
+  AC: TCanvas;
+  I: Integer;
+  R, IR: TRect;
+  Cap: string;
+  IconH: HICON;
+  TextLeft: Integer;
+begin
+  Bmp := TBitmap.Create;
+  try
+    Bmp.SetSize(ClientWidth, ClientHeight);
+    AC := Bmp.Canvas;
+    AC.Brush.Style := bsSolid;
+    AC.Brush.Color := COLOR_BG;
+    AC.FillRect(Rect(0, 0, Width, Height));
+    AC.Font := Font;
+
+    for I := 0 to ItemCount - 1 do
+    begin
+      R := FItemRects[I];
+      if IsSepCtx(I) then
+      begin
+        AC.Pen.Style := psSolid;
+        AC.Pen.Width := 1;
+        AC.Pen.Color := COLOR_SEP;
+        AC.MoveTo(R.Left + 6, (R.Top + R.Bottom) div 2);
+        AC.LineTo(R.Right - 6, (R.Top + R.Bottom) div 2);
+        Continue;
+      end;
+
+      if (I = FHover) and IsEnabledCtx(I) then
+      begin
+        AC.Brush.Style := bsSolid;
+        AC.Brush.Color := COLOR_HOVER;
+        AC.Pen.Style := psClear;
+        AC.RoundRect(R.Left, R.Top, R.Right, R.Bottom, 6, 6);
+        AC.Pen.Style := psSolid;
+      end;
+
+      TextLeft := R.Left + 11;
+      if FMode = cmmBrowsers then
+      begin
+        IR := Rect(R.Left + 5, R.Top + (CTX_ITEM_H - CTX_ICON) div 2,
+          R.Left + 5 + CTX_ICON, R.Top + (CTX_ITEM_H + CTX_ICON) div 2);
+        IconH := GetAppIcon(ItemIconCtx(I));
+        if IconH <> 0 then
+          DrawIconEx(AC.Handle, IR.Left, IR.Top, IconH, CTX_ICON, CTX_ICON,
+            0, HBRUSH(0), DI_NORMAL)
+        else
+          DrawBuiltInIcon(AC.Handle, bkApp, IR);
+        TextLeft := R.Left + 5 + CTX_ICON + 7;
+      end;
+
+      AC.Brush.Style := bsSolid;
+      AC.Brush.Style := bsClear;
+      if IsEnabledCtx(I) then
+        AC.Font.Color := COLOR_TEXT
+      else
+        AC.Font.Color := COLOR_DISABLED;
+      Cap := ItemCaption(I);
+      AC.TextOut(TextLeft, R.Top + (CTX_ITEM_H - AC.TextHeight('Hg')) div 2, Cap);
+
+      if HasSubCtx(I) then
+      begin
+        if I = FHover then
+          DrawRightArrow(AC, R.Right - 12, R.Top + CTX_ITEM_H div 2, 3, COLOR_ACCENT)
+        else
+          DrawRightArrow(AC, R.Right - 12, R.Top + CTX_ITEM_H div 2, 3, COLOR_ARROW);
+      end;
+    end;
+
+    AC.Pen.Style := psSolid;
+    AC.Pen.Width := 1;
+    AC.Pen.Color := COLOR_BORDER;
+    AC.Brush.Style := bsClear;
+    AC.RoundRect(1, 1, Width - 1, Height - 1, CTX_CORNER, CTX_CORNER);
+
+    Canvas.Draw(0, 0, Bmp);
+  finally
+    Bmp.Free;
+  end;
+end;
+
+procedure TContextMenuForm.HandleCMMouseLeaveCtx(var Msg: TLMessage);
+begin
+  if (FHover >= 0) and (FSub = nil) then
+  begin
+    FHover := -1;
+    Invalidate;
+  end;
+end;
+
+procedure TContextMenuForm.HandleMouseMoveCtx(Sender: TObject;
+  Shift: TShiftState; X, Y: Integer);
+var
+  NewHover: Integer;
+begin
+  NewHover := HitTestCtx(X, Y);
+  if NewHover = FHover then Exit;
+  FHover := NewHover;
+  if FMode = cmmRoot then
+  begin
+    if HasSubCtx(2) and (FHover = 2) then
+    begin
+      FSubTimer.Enabled := False;
+      FSubTimer.Enabled := True;
+    end
+    else
+    begin
+      FSubTimer.Enabled := False;
+      CloseBrowserSubmenu;
+    end;
+  end;
+  Invalidate;
+end;
+
+procedure TContextMenuForm.OnSubTimerCtx(Sender: TObject);
+var
   P: TPoint;
   R: TRect;
 begin
-  if Length(OpenMenus) = 0 then Exit;
+  FSubTimer.Enabled := False;
+  if (FMode <> cmmRoot) or (FSub <> nil) or not HasSubCtx(2) then Exit;
+  if FHover = 2 then
+  begin
+    OpenBrowserSubmenu;
+    Exit;
+  end;
   GetCursorPos(P);
-  for I := 0 to Length(OpenMenus) - 1 do
-    if OpenMenus[I].HandleAllocated and
-       GetWindowRect(OpenMenus[I].Handle, R) then
+  R := FItemRects[2];
+  OffsetRect(R, Self.Left, Self.Top);
+  if PtInRect(R, P) then
+    OpenBrowserSubmenu;
+end;
+
+procedure TContextMenuForm.OpenBrowserSubmenu;
+var
+  Sub: TContextMenuForm;
+  SubLeft, SubTop: Integer;
+begin
+  if (FMode <> cmmRoot) or (FSub <> nil) then Exit;
+  if (FBrowsers = nil) or (FBrowsers.Count = 0) then Exit;
+  FSubTimer.Enabled := False;
+
+  Sub := TContextMenuForm.CreateNew(nil);
+  Sub.InitBrowsers(FURL, FBrowsers);
+  Sub.FWork := FWork;
+  Sub.LayoutCtx;
+
+  SubLeft := Self.Left + Self.Width + 2;
+  SubTop := Self.Top + FItemRects[2].Top;
+  if SubLeft + Sub.Width > FWork.Right then
+    SubLeft := Self.Left - Sub.Width - 2;
+  if SubLeft < FWork.Left then SubLeft := FWork.Left;
+  if SubTop + Sub.Height > FWork.Bottom then
+    SubTop := FWork.Bottom - Sub.Height;
+  if SubTop < FWork.Top then SubTop := FWork.Top;
+  Sub.Left := SubLeft;
+  Sub.Top := SubTop;
+  FSub := Sub;
+
+  RegisterContext(Sub);
+  Sub.Show;
+  SetWindowPos(Sub.Handle, HWND_TOPMOST, 0, 0, 0, 0,
+    SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+  Sub.Invalidate;
+  Sub.SetFocus;
+end;
+
+procedure TContextMenuForm.CloseBrowserSubmenu;
+begin
+  if FSub <> nil then
+  begin
+    UnregisterContext(FSub);
+    FSub.Visible := False;
+    FSub.Release;
+    FSub := nil;
+  end;
+end;
+
+procedure TContextMenuForm.ChooseCtx(AIdx: Integer);
+begin
+  if FMode = cmmRoot then
+  begin
+    if AIdx = 0 then
     begin
-      // 与关闭判定同样的容差：贴边空隙/菜单间隙/圆角不算菜单外
-      R := Rect(R.Left - CLOSE_SLOP, R.Top - CLOSE_SLOP,
-        R.Right + CLOSE_SLOP, R.Bottom + CLOSE_SLOP);
-      if PtInRect(R, P) then
-        Exit; // 菜单内的点击交给正常 MouseUp 处理
+      CopyTextToClipboard(FURL);
+      TMenuForm.CloseAllMenus;
     end;
-  DebugLog('Outside mousedown -> close all');
-  CloseAllMenus;
+  end
+  else
+  begin
+    if (FBrowsers <> nil) and (AIdx >= 0) and (AIdx < FBrowsers.Count) then
+      LaunchUrlInBrowser(FURL, FBrowsers[AIdx].Path);
+    TMenuForm.CloseAllMenus;
+  end;
+end;
+
+procedure TContextMenuForm.HandleMouseUpCtx(Sender: TObject;
+  Button: TMouseButton; Shift: TShiftState; X, Y: Integer);
+var
+  Idx: Integer;
+begin
+  if Button <> mbLeft then Exit;
+  Idx := HitTestCtx(X, Y);
+  if Idx < 0 then Exit;
+  if IsSepCtx(Idx) or not IsEnabledCtx(Idx) then Exit;
+  if HasSubCtx(Idx) then
+  begin
+    FSubTimer.Enabled := False;
+    OpenBrowserSubmenu;
+    Invalidate;
+    Exit;
+  end;
+  ChooseCtx(Idx);
+end;
+
+procedure TContextMenuForm.HandleKeyDownCtx(Sender: TObject; var Key: Word;
+  Shift: TShiftState);
+begin
+  if Key = VK_ESCAPE then
+  begin
+    Key := 0;
+    TMenuForm.CloseAllMenus;
+  end;
+end;
+
+procedure TContextMenuForm.HandleWMActivateCtx(var Msg: TLMActivate);
+var
+  Related: HWND;
+begin
+  inherited;
+  if (Msg.Active <> WA_INACTIVE) or
+     ((Length(OpenMenus) = 0) and (Length(OpenContexts) = 0)) then Exit;
+  Related := Msg.ActiveWindow;
+  if ActiveWindowIsOpenPopup(Related) then Exit;
+  TMenuForm.CloseAllMenus;
 end;
 
 class procedure TMenuForm.PopupAtEdge(AEdge: TEdge; AMonitor: TRect; const APos: TPoint);
@@ -684,6 +1349,7 @@ var
   Saved: array of TMenuForm;
   I: Integer;
 begin
+  CloseAllContexts;
   if Length(OpenMenus) = 0 then Exit;
   DebugLog(Format('CloseAllMenus: count=%d', [Length(OpenMenus)]));
   // 先摘下注册表再释放，防止 Visible=False 触发 Deactivate 造成递归

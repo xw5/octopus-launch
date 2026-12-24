@@ -9,6 +9,10 @@ uses
 
 // 执行一个菜单项：url 打默认浏览器、dir 打 explorer、app 带参数/工作目录/提权启动
 procedure LaunchItem(AItem: TMenuItem);
+// 打开网址；ABrowserPath 为空走默认浏览器，否则用指定浏览器 exe
+procedure LaunchUrlInBrowser(const AURL, ABrowserPath: string);
+// 复制文本到 Windows 剪贴板
+procedure CopyTextToClipboard(const S: string);
 
 implementation
 
@@ -37,30 +41,92 @@ begin
     SW_SHOWNORMAL);
 end;
 
+procedure LaunchUrlInBrowser(const AURL, ABrowserPath: string);
+var
+  Url, Browser, UrlArg: string;
+  Ret: Integer;
+begin
+  Url := Trim(AURL);
+  if Url = '' then Exit;
+  if (Pos('://', Url) = 0) and (Pos('mailto:', LowerCase(Url)) <> 1) then
+    Url := 'https://' + Url;
+
+  Browser := Trim(ABrowserPath);
+  if Browser = '' then
+  begin
+    Ret := ShellExecuteW(0, 'open', PWideChar(UnicodeString(Url)),
+      nil, nil, SW_SHOWNORMAL);
+    DebugLog(Format('LaunchItem url ret=%d target=%s', [Ret, Url]));
+    if Ret <= 32 then
+    begin
+      // 兜底：交给 cmd start 调默认浏览器
+      Ret := ShellExecuteW(0, 'open', 'cmd.exe',
+        PWideChar(UnicodeString('/c start "" "' + Url + '"')),
+        nil, SW_HIDE);
+      DebugLog(Format('LaunchItem url fallback ret=%d', [Ret]));
+    end;
+    Exit;
+  end;
+
+  if not FileExists(Browser) then
+  begin
+    MessageBoxW(0, PWideChar(UnicodeString(L(lkBrowserNotExist) + Browser)),
+      PWideChar(UnicodeString('octopus-launch')), MB_ICONWARNING);
+    Exit;
+  end;
+
+  UrlArg := '"' + StringReplace(Url, '"', '%22', [rfReplaceAll]) + '"';
+  Ret := ShellExecuteW(0, 'open', PWideChar(UnicodeString(Browser)),
+    PWideChar(UnicodeString(UrlArg)), nil, SW_SHOWNORMAL);
+  DebugLog(Format('LaunchUrlInBrowser ret=%d browser=%s url=%s',
+    [Ret, Browser, Url]));
+  if Ret <= 32 then
+  begin
+    Ret := ShellExecuteW(0, 'open', 'cmd.exe',
+      PWideChar(UnicodeString('/c start "" "' + Browser + '" "' + Url + '"')),
+      nil, SW_HIDE);
+    DebugLog(Format('LaunchUrlInBrowser fallback ret=%d', [Ret]));
+  end;
+end;
+
+procedure CopyTextToClipboard(const S: string);
+var
+  W: UnicodeString;
+  N: NativeUInt;
+  HMem: THandle;
+  Data: Pointer;
+begin
+  if not OpenClipboard(0) then Exit;
+  try
+    EmptyClipboard;
+    W := UnicodeString(S);
+    N := (Length(W) + 1) * SizeOf(WideChar);
+    HMem := GlobalAlloc(GMEM_MOVEABLE, N);
+    if HMem = 0 then Exit;
+    Data := GlobalLock(HMem);
+    if Data = nil then
+    begin
+      GlobalFree(HMem);
+      Exit;
+    end;
+    FillChar(Data^, N, 0);
+    if Length(W) > 0 then
+      Move(PWideChar(W)^, Data^, Length(W) * SizeOf(WideChar));
+    GlobalUnlock(HMem);
+    if SetClipboardData(CF_UNICODETEXT, HMem) = 0 then
+      GlobalFree(HMem);
+  finally
+    CloseClipboard;
+  end;
+end;
+
 procedure LaunchItem(AItem: TMenuItem);
 var
   Target, WorkDir: string;
-  Ret: Integer;
 begin
   case AItem.Typ of
     itUrl:
-      begin
-        Target := Trim(AItem.Target);
-        if Target = '' then Exit;
-        if (Pos('://', Target) = 0) and (Pos('mailto:', LowerCase(Target)) <> 1) then
-          Target := 'https://' + Target;
-        Ret := ShellExecuteW(0, 'open', PWideChar(UnicodeString(Target)),
-          nil, nil, SW_SHOWNORMAL);
-        DebugLog(Format('LaunchItem url ret=%d target=%s', [Ret, Target]));
-        if Ret <= 32 then
-        begin
-          // 兜底：交给 cmd start 调默认浏览器
-          Ret := ShellExecuteW(0, 'open', 'cmd.exe',
-            PWideChar(UnicodeString('/c start "" "' + Target + '"')),
-            nil, SW_HIDE);
-          DebugLog(Format('LaunchItem url fallback ret=%d', [Ret]));
-        end;
-      end;
+      LaunchUrlInBrowser(AItem.Target, '');
     itDir:
       begin
         Target := Trim(AItem.Target);

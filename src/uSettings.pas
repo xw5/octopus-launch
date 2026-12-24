@@ -9,15 +9,22 @@ uses
   Spin, Dialogs, Graphics, uConfig;
 
 type
+  TTreeDropPos = (tdpNone, tdpBefore, tdpAfter, tdpChild, tdpRootEnd);
+
   { TSettingsForm - 纯代码构建的设置窗口 }
   TSettingsForm = class(TForm)
   private
     FLoading: Boolean;
     FCurrent: TMenuItem;
+    FDragSrcNode: TTreeNode;  // 本次拖拽真正按下的节点（避免误拖选中项）
     // 分组框与标签需保留引用，语言切换时统一更新文案并重排
-    GBTrigger, GBMenu: TGroupBox;
+    GBTrigger, GBMenu, GBBrowser: TGroupBox;
     LblDwell, LblZone, LblName, LblType, LblTarget, LblParams, LblWorkDir,
-    LblLang: TLabel;
+    LblLang, LblBrowserName, LblBrowserPath: TLabel;
+    // 浏览器管理
+    LbBrowsers: TListBox;
+    EdBrowserName, EdBrowserPath: TEdit;
+    BtnBrowseBrowser, BtnAddBrowser, BtnDelBrowser: TButton;
     // 触发区
     CbTop, CbBottom, CbLeft, CbRight, CbAutoRun: TCheckBox;
     SeDwell, SeZone: TSpinEdit;
@@ -58,6 +65,16 @@ type
     procedure DoUp(Sender: TObject);
     procedure DoDown(Sender: TObject);
     procedure DoMove(Delta: Integer);
+    // 树拖拽：调整菜单项同级顺序与父子归属
+    function IsNodeSelfOrAncestor(Ancestor, Node: TTreeNode): Boolean;
+    function ResolveDropPlace(SrcNode: TTreeNode; X, Y: Integer;
+      out TgtNode: TTreeNode; out DropPos: TTreeDropPos): Boolean;
+    procedure UpdateDragMark(TgtNode: TTreeNode; DropPos: TTreeDropPos);
+    procedure TreeMouseDown(Sender: TObject; Button: TMouseButton;
+      Shift: TShiftState; X, Y: Integer);
+    procedure TreeDragOver(Sender, Source: TObject; X, Y: Integer;
+      State: TDragState; var Accept: Boolean);
+    procedure TreeDragDrop(Sender, Source: TObject; X, Y: Integer);
     procedure DoImport(Sender: TObject);
     procedure DoExport(Sender: TObject);
     procedure NameChanged(Sender: TObject);
@@ -68,6 +85,10 @@ type
     procedure AdminChanged(Sender: TObject);
     procedure BrowseTarget(Sender: TObject);
     procedure BrowseDir(Sender: TObject);
+    procedure RefreshBrowserList;
+    procedure BrowseBrowser(Sender: TObject);
+    procedure DoAddBrowser(Sender: TObject);
+    procedure DoDelBrowser(Sender: TObject);
     procedure DoSave(Sender: TObject);
     procedure DoCancel(Sender: TObject);
   public
@@ -109,7 +130,7 @@ constructor TSettingsForm.CreateNew(AOwner: TComponent; Num: Integer);
 begin
   inherited CreateNew(AOwner, Num);
   Width := 740;
-  Height := 570;
+  Height := 746;
   Position := poScreenCenter;
   BorderIcons := [biSystemMenu, biMinimize]; // 去掉最大化按钮
   BorderStyle := bsSingle;
@@ -122,6 +143,7 @@ begin
   DlgDir := TSelectDirectoryDialog.Create(Self);
   BuildUI;
   ApplyCaptions;
+  RefreshBrowserList;
   RebuildTree;
 
   CbTop.Checked := edTop in Config.Edges;
@@ -214,6 +236,12 @@ begin
   Tree.Left := 10; Tree.Top := 40; Tree.Width := 250; Tree.Height := 338;
   Tree.OnSelectionChanged := @TreeSelectionChanged;
   Tree.ReadOnly := True;
+  // 整行可命中，拖拽时空白/缩进区域也能落到节点上
+  Tree.Options := Tree.Options + [tvoRowSelect];
+  Tree.DragMode := dmAutomatic;
+  Tree.OnMouseDown := @TreeMouseDown;
+  Tree.OnDragOver := @TreeDragOver;
+  Tree.OnDragDrop := @TreeDragDrop;
 
   BtnAdd := MakeBtn(GBMenu, '', 270, 18, 105, @DoAdd);
   BtnAddChild := MakeBtn(GBMenu, '', 270, 48, 105, @DoAddChild);
@@ -261,11 +289,37 @@ begin
   CbAdmin.Left := 445; CbAdmin.Top := 170;
   CbAdmin.OnChange := @AdminChanged;
 
+  // ---- 浏览器 ----
+  GBBrowser := TGroupBox.Create(Self);
+  GBBrowser.Parent := Self;
+  GBBrowser.Left := 10; GBBrowser.Top := 516;
+  GBBrowser.Width := 720; GBBrowser.Height := 180;
+
+  // 上下布局：列表通栏在上，名称/程序录入与按钮在下
+  LbBrowsers := TListBox.Create(Self);
+  LbBrowsers.Parent := GBBrowser;
+  LbBrowsers.Left := 10; LbBrowsers.Top := 22;
+  LbBrowsers.Width := 700; LbBrowsers.Height := 76;
+
+  LblBrowserName := MakeLabel(GBBrowser, 10, 104);
+  EdBrowserName := TEdit.Create(Self);
+  EdBrowserName.Parent := GBBrowser;
+  EdBrowserName.Left := 62; EdBrowserName.Top := 100; EdBrowserName.Width := 150;
+
+  LblBrowserPath := MakeLabel(GBBrowser, 226, 104);
+  EdBrowserPath := TEdit.Create(Self);
+  EdBrowserPath.Parent := GBBrowser;
+  EdBrowserPath.Left := 288; EdBrowserPath.Top := 100; EdBrowserPath.Width := 340;
+  BtnBrowseBrowser := MakeBtn(GBBrowser, '', 634, 98, 66, @BrowseBrowser);
+
+  BtnAddBrowser := MakeBtn(GBBrowser, '', 62, 130, 85, @DoAddBrowser);
+  BtnDelBrowser := MakeBtn(GBBrowser, '', 154, 130, 85, @DoDelBrowser);
+
   // ---- 语言 ----
-  LblLang := MakeLabel(Self, 15, 524);
+  LblLang := MakeLabel(Self, 15, 710);
   CmbLang := TComboBox.Create(Self);
   CmbLang.Parent := Self;
-  CmbLang.Left := 75; CmbLang.Top := 520; CmbLang.Width := 120;
+  CmbLang.Left := 75; CmbLang.Top := 706; CmbLang.Width := 120;
   CmbLang.Style := csDropDownList;
   // 语言名固定显示原生名称，不随语言切换；"跟随系统"文案在 ApplyCaptions 中按当前语言刷新
   CmbLang.Items.Add('跟随系统');
@@ -274,8 +328,8 @@ begin
   CmbLang.OnChange := @LangChanged;
 
   // ---- 底部按钮 ----
-  BtnSave := MakeBtn(Self, '', 545, 520, 85, @DoSave);
-  BtnCancel := MakeBtn(Self, '', 640, 520, 85, @DoCancel);
+  BtnSave := MakeBtn(Self, '', 545, 706, 85, @DoSave);
+  BtnCancel := MakeBtn(Self, '', 640, 706, 85, @DoCancel);
 end;
 
 procedure TSettingsForm.ApplyCaptions;
@@ -351,6 +405,14 @@ begin
     BtnSave.Caption := L(lkSave);
     BtnCancel.Caption := L(lkCancel);
 
+    // 浏览器管理
+    GBBrowser.Caption := ' ' + L(lkBrowserGroup) + ' ';
+    LblBrowserName.Caption := L(lkBrowserName);
+    LblBrowserPath.Caption := L(lkBrowserPath);
+    BtnBrowseBrowser.Caption := L(lkBrowse);
+    BtnAddBrowser.Caption := L(lkBrowserAdd);
+    BtnDelBrowser.Caption := L(lkDelete);
+
     // 语言下拉跟随配置（FLoading 保证 OnChange 不会误触发）
     LblLang.Caption := L(lkLanguage);
     CmbLang.Items[0] := L(lkLangSystem);
@@ -389,6 +451,7 @@ begin
     Tree.Items.EndUpdate;
   end;
   FCurrent := nil;
+  FDragSrcNode := nil;
   UpdateDetailEnable;
 end;
 
@@ -622,6 +685,199 @@ begin
     LoadDetail(Tree.Selected);
 end;
 
+function TSettingsForm.IsNodeSelfOrAncestor(Ancestor, Node: TTreeNode): Boolean;
+var
+  N: TTreeNode;
+begin
+  Result := False;
+  N := Node;
+  while N <> nil do
+  begin
+    if N = Ancestor then
+      Exit(True);
+    N := N.Parent;
+  end;
+end;
+
+function TSettingsForm.ResolveDropPlace(SrcNode: TTreeNode; X, Y: Integer;
+  out TgtNode: TTreeNode; out DropPos: TTreeDropPos): Boolean;
+var
+  R: TRect;
+  MidY, Edge: Integer;
+begin
+  Result := False;
+  TgtNode := nil;
+  DropPos := tdpNone;
+  if SrcNode = nil then Exit;
+
+  TgtNode := Tree.GetNodeAt(X, Y);
+  if TgtNode = nil then
+  begin
+    // 空白区域：放到根列表末尾
+    if (X >= 0) and (Y >= 0) and (X < Tree.ClientWidth) and (Y < Tree.ClientHeight) then
+    begin
+      DropPos := tdpRootEnd;
+      Result := True;
+    end;
+    Exit;
+  end;
+
+  // 不能拖到自己或自己的子项里（防止层级成环）
+  if IsNodeSelfOrAncestor(SrcNode, TgtNode) then
+    Exit;
+
+  R := TgtNode.DisplayRect(False);
+  MidY := (R.Top + R.Bottom) div 2;
+  Edge := (R.Bottom - R.Top) div 4;
+  if Edge < 3 then Edge := 3;
+
+  if TMenuItem(TgtNode.Data).Typ = itSep then
+  begin
+    // 分隔线不能作为父项：上半=前，下半=后
+    if Y < MidY then DropPos := tdpBefore else DropPos := tdpAfter;
+  end
+  else if Y < R.Top + Edge then
+    DropPos := tdpBefore
+  else if Y >= R.Bottom - Edge then
+    DropPos := tdpAfter
+  else
+    DropPos := tdpChild;
+
+  Result := True;
+end;
+
+procedure TSettingsForm.UpdateDragMark(TgtNode: TTreeNode; DropPos: TTreeDropPos);
+var
+  LastRoot: TTreeNode;
+begin
+  case DropPos of
+    tdpBefore:
+      Tree.SetInsertMark(TgtNode, tvimAsPrevSibling);
+    tdpAfter:
+      Tree.SetInsertMark(TgtNode, tvimAsNextSibling);
+    tdpRootEnd:
+      begin
+        if Config.Items.Count > 0 then
+        begin
+          LastRoot := FindNodeByData(Config.Items[Config.Items.Count - 1]);
+          if LastRoot <> nil then
+            Tree.SetInsertMark(LastRoot, tvimAsNextSibling)
+          else
+            Tree.SetInsertMark(nil, tvimNone);
+        end
+        else
+          Tree.SetInsertMark(nil, tvimAsFirstChild);
+      end;
+  else
+    // 中间区域=成为子项，靠节点自身的拖放高亮提示
+    Tree.SetInsertMark(nil, tvimNone);
+  end;
+end;
+
+procedure TSettingsForm.TreeMouseDown(Sender: TObject; Button: TMouseButton;
+  Shift: TShiftState; X, Y: Integer);
+begin
+  if Button = mbLeft then
+    FDragSrcNode := Tree.GetNodeAt(X, Y)
+  else
+    FDragSrcNode := nil;
+end;
+
+procedure TSettingsForm.TreeDragOver(Sender, Source: TObject; X, Y: Integer;
+  State: TDragState; var Accept: Boolean);
+var
+  SrcNode, TgtNode: TTreeNode;
+  DropPos: TTreeDropPos;
+begin
+  Accept := False;
+  // 注意：LCL 在放下鼠标时也会以 dsDragLeave 调一次 OnDragOver，并用返回的
+  // Accept 决定是否继续派发 OnDragDrop，所以这里只清提示、不能直接拒绝
+  if State = dsDragLeave then
+    Tree.SetInsertMark(nil, tvimNone);
+  if Source <> Tree then Exit;
+  SrcNode := FDragSrcNode;
+  if SrcNode = nil then Exit;
+  Accept := ResolveDropPlace(SrcNode, X, Y, TgtNode, DropPos);
+  if Accept then
+  begin
+    if State = dsDragLeave then
+      Tree.SetInsertMark(nil, tvimNone)
+    else
+      UpdateDragMark(TgtNode, DropPos);
+  end
+  else
+    Tree.SetInsertMark(nil, tvimNone);
+end;
+
+procedure TSettingsForm.TreeDragDrop(Sender, Source: TObject; X, Y: Integer);
+var
+  SrcNode, TgtNode, NewNode: TTreeNode;
+  DropPos: TTreeDropPos;
+  SrcItem, TgtItem: TMenuItem;
+  SrcList, DstList: TMenuItemList;
+  SrcIdx, DstIdx: Integer;
+begin
+  Tree.SetInsertMark(nil, tvimNone);
+  SrcNode := FDragSrcNode;
+  FDragSrcNode := nil;
+  if Source <> Tree then Exit;
+  if SrcNode = nil then Exit;
+  if not ResolveDropPlace(SrcNode, X, Y, TgtNode, DropPos) then Exit;
+
+  CommitDetail;
+  SrcItem := TMenuItem(SrcNode.Data);
+  SrcList := GetParentList(SrcNode);
+  SrcIdx := SrcList.IndexOf(SrcItem);
+  if SrcIdx < 0 then Exit;
+
+  if DropPos = tdpRootEnd then
+  begin
+    DstList := Config.Items;
+    DstIdx := DstList.Count;
+  end
+  else
+  begin
+    TgtItem := TMenuItem(TgtNode.Data);
+    case DropPos of
+      tdpBefore:
+        begin
+          DstList := GetParentList(TgtNode);
+          DstIdx := DstList.IndexOf(TgtItem);
+        end;
+      tdpAfter:
+        begin
+          DstList := GetParentList(TgtNode);
+          DstIdx := DstList.IndexOf(TgtItem) + 1;
+        end;
+      tdpChild:
+        begin
+          DstList := TgtItem.Children;
+          DstIdx := DstList.Count;
+        end;
+    else
+      Exit;
+    end;
+  end;
+  if DstIdx < 0 then Exit;
+
+  // 从原列表摘除（Extract 不释放对象；Remove/Delete 会触发 TObjectList 释放）后插入目标位置；
+  // 同列表内后移时插入下标需前移一位
+  SrcList.Extract(SrcItem);
+  if (DstList = SrcList) and (DstIdx > SrcIdx) then
+    Dec(DstIdx);
+  DstList.Insert(DstIdx, SrcItem);
+
+  // RebuildTree 会清空树并触发 SelectionChanged，先断开详情引用
+  FCurrent := nil;
+  RebuildTree;
+  NewNode := FindNodeByData(SrcItem);
+  if NewNode <> nil then
+  begin
+    Tree.Selected := NewNode;
+    LoadDetail(NewNode);
+  end;
+end;
+
 procedure TSettingsForm.DoImport(Sender: TObject);
 begin
   DlgOpen.Filter := L(lkMenuFilter);
@@ -712,6 +968,68 @@ begin
     EdWorkDir.Text := DlgDir.FileName;
 end;
 
+procedure TSettingsForm.RefreshBrowserList;
+var
+  I: Integer;
+  B: TBrowserItem;
+begin
+  LbBrowsers.Items.BeginUpdate;
+  try
+    LbBrowsers.Items.Clear;
+    for I := 0 to Config.Browsers.Count - 1 do
+    begin
+      B := Config.Browsers[I];
+      if B.Name <> '' then
+        LbBrowsers.Items.Add(B.Name + '  -  ' + B.Path)
+      else
+        LbBrowsers.Items.Add(B.Path);
+    end;
+  finally
+    LbBrowsers.Items.EndUpdate;
+  end;
+end;
+
+procedure TSettingsForm.BrowseBrowser(Sender: TObject);
+begin
+  DlgOpen.Filter := L(lkProgFilter);
+  if DlgOpen.Execute then
+  begin
+    EdBrowserPath.Text := DlgOpen.FileName;
+    if Trim(EdBrowserName.Text) = '' then
+      EdBrowserName.Text := ChangeFileExt(ExtractFileName(DlgOpen.FileName), '');
+  end;
+end;
+
+procedure TSettingsForm.DoAddBrowser(Sender: TObject);
+var
+  BName, Path: string;
+  Idx: Integer;
+begin
+  BName := Trim(EdBrowserName.Text);
+  Path := Trim(EdBrowserPath.Text);
+  if Path = '' then Exit;
+  if BName = '' then
+    BName := ChangeFileExt(ExtractFileName(Path), '');
+  Idx := Config.Browsers.IndexByPath(Path);
+  if Idx >= 0 then
+    Config.Browsers[Idx].Name := BName
+  else
+    Config.Browsers.AddBrowser(BName, Path);
+  RefreshBrowserList;
+  EdBrowserName.Text := '';
+  EdBrowserPath.Text := '';
+end;
+
+procedure TSettingsForm.DoDelBrowser(Sender: TObject);
+var
+  Idx: Integer;
+begin
+  Idx := LbBrowsers.ItemIndex;
+  if (Idx < 0) or (Idx >= Config.Browsers.Count) then Exit;
+  Config.Browsers.Delete(Idx);
+  RefreshBrowserList;
+end;
+
 procedure TSettingsForm.DoSave(Sender: TObject);
 begin
   CommitDetail;
@@ -750,6 +1068,9 @@ begin
   // 本窗体文案需手动重排，语言下拉也会在 ApplyCaptions 中同步回配置值
   FCurrent := nil;
   Config.LoadFromFile(ConfigFilePath);
+  RefreshBrowserList;
+  EdBrowserName.Text := '';
+  EdBrowserPath.Text := '';
   RebuildTree;
   ApplyCaptions;
   Close;

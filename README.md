@@ -21,11 +21,12 @@ octopus-launch 是一个 Windows 桌面工具：把鼠标推到屏幕边缘并�
 - **防误触设计**：热区宽度（`edgeZone`）与停留时长（`dwellMs`）均可调，带迟滞退出区防止微抖动反复归零
 - **四种菜单项类型**：
   - `app` — 启动程序，可带参数、工作目录，支持 UAC 提权（以管理员运行）
-  - `url` — 用默认浏览器打开网址（自动补全 `https://`，带 `cmd start` 兜底）
+  - `url` — 用默认浏览器打开网址（自动补全 `https://`，带 `cmd start` 兜底）；支持后台抓取并缓存站点 Favicon，右键可复制网址或改用指定浏览器打开
   - `dir` — 用资源管理器打开文件夹
   - `sep` — 分隔线
 - **无限层级子菜单**
-- **图形化设置窗口**：托盘图标右键 →"设置..."（或双击托盘图标），树形编辑菜单、配置触发区与开机自启
+- **浏览器管理**：自动探测本机已安装浏览器，可在设置窗口增删自定义浏览器，网址项右键可指定浏览器打开
+- **图形化设置窗口**：托盘图标右键 →"设置..."（或双击托盘图标），树形编辑菜单（支持拖拽调整顺序与层级）、配置触发区、浏览器与开机自启
 - **开机自启**：写入注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 - **低级鼠标钩子 + 看门狗**：Windows 静默移除钩子时自动重装，保证长期驻留可靠
 - **单实例**：通过命名互斥量防止重复启动
@@ -42,6 +43,9 @@ octopus-launch 是一个 Windows 桌面工具：把鼠标推到屏幕边缘并�
   "dwellMs": 300,
   "edgeZone": 10,
   "language": "zh",
+  "browsers": [
+    { "name": "Microsoft Edge", "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" }
+  ],
   "menu": [
     {
       "name": "终端",
@@ -74,8 +78,11 @@ octopus-launch 是一个 Windows 桌面工具：把鼠标推到屏幕边缘并�
 | `dwellMs` | 边缘停留多少毫秒后触发 | 0–5000，默认 300 |
 | `edgeZone` | 边缘热区宽度（像素） | 2–200，默认 10 |
 | `language` | 界面语言（设置窗口可切换） | `zh` / `en`，默认跟随系统 |
+| `browsers` | 可选浏览器列表（首次运行自动探测；缺省时自动填充） | `[{ "name", "path" }]` |
 
 菜单项字段：`name`（名称）、`type`（`app`/`url`/`dir`/`sep`）、`target`（目标路径或网址）、`params`（程序参数）、`workdir`（工作目录）、`admin`（提权运行）、`children`（子菜单）。
+
+站点图标缓存目录：`%APPDATA%\octopus-launch\favicons`。
 
 ### 从源码构建
 
@@ -100,7 +107,8 @@ src/
   uLauncher.pas       菜单项执行（app/url/dir）
   uConfig.pas         JSON 配置读写、调试日志
   uSettings.pas       设置窗口
-  uIcons.pas          图标缓存
+  uIcons.pas          图标缓存与内置图标
+  uFavicons.pas       站点 Favicon 异步抓取与磁盘缓存
   octopus.rc/.ico     图标资源
 test/                 开发期测试脚本与截图
 ```
@@ -126,11 +134,12 @@ octopus-launch is a Windows desktop utility: push your mouse against a screen ed
 - **Anti-mistouch design**: hot-zone width (`edgeZone`) and dwell time (`dwellMs`) are both tunable, with a hysteresis exit zone so tiny jitters don't reset the timer repeatedly
 - **Four menu item types**:
   - `app` — launch a program with optional parameters, working directory, and UAC elevation (run as administrator)
-  - `url` — open a URL in the default browser (auto-prepends `https://`, with a `cmd start` fallback)
+  - `url` — open a URL in the default browser (auto-prepends `https://`, with a `cmd start` fallback); fetches and caches site favicons in the background, and supports right-click → Copy URL / Open with browser
   - `dir` — open a folder in Explorer
   - `sep` — separator line
 - **Unlimited submenu nesting**
-- **GUI settings window**: tray icon right-click → "Settings..." (or double-click the tray icon); tree-based menu editor, trigger-zone configuration, and auto-start toggle
+- **Browser management**: auto-detects installed browsers; add or remove custom browsers in settings and pick one from a URL item's context menu
+- **GUI settings window**: tray icon right-click → "Settings..." (or double-click the tray icon); drag-and-drop menu tree editor, trigger-zone configuration, browser management, and auto-start toggle
 - **Auto-start on login**: written to registry `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
 - **Low-level mouse hook + watchdog**: automatically reinstalls the hook if Windows silently removes it, ensuring long-term reliability
 - **Single instance**: enforced via a named mutex
@@ -147,6 +156,9 @@ Example:
   "dwellMs": 300,
   "edgeZone": 10,
   "language": "en",
+  "browsers": [
+    { "name": "Microsoft Edge", "path": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" }
+  ],
   "menu": [
     {
       "name": "Terminal",
@@ -179,8 +191,11 @@ Example:
 | `dwellMs` | Milliseconds to dwell at the edge before triggering | 0–5000, default 300 |
 | `edgeZone` | Edge hot-zone width in pixels | 2–200, default 10 |
 | `language` | UI language (switchable in the settings window) | `zh` / `en`, default follows the system |
+| `browsers` | Optional browser list (auto-detected on first run; auto-populated if absent) | `[{ "name", "path" }]` |
 
 Menu item fields: `name`, `type` (`app`/`url`/`dir`/`sep`), `target` (path or URL), `params` (program arguments), `workdir`, `admin` (elevated launch), `children` (submenu).
+
+Favicon cache directory: `%APPDATA%\octopus-launch\favicons`.
 
 ### Building from Source
 
@@ -205,7 +220,8 @@ src/
   uLauncher.pas       Menu item execution (app/url/dir)
   uConfig.pas         JSON config read/write, debug log
   uSettings.pas       Settings window
-  uIcons.pas          Icon cache
+  uIcons.pas          Icon cache and built-in icons
+  uFavicons.pas       Async site favicon fetching and disk cache
   octopus.rc/.ico     Icon resources
 test/                 Development-time test scripts and screenshots
 ```
